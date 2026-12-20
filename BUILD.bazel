@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "dns_probe",
+    o3 = True,
+    deps = [
+        "//core:dns_probe_core",
+        "@rattle//library/std",
+    ],
+)

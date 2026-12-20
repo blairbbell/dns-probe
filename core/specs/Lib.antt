@@ -1,0 +1,27 @@
+-- Mathematical specifications for dns_probe_core.
+-- Contracts in src/lib.rt refer to these definitions via specs.<name>.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from std.Bool use Bool, cond, true, false, ◌&&◌
+
+-- Exact 6-bit health bitmask for an RFC 1035 UDP DNS probe:
+--   bit 0 (1):  !replied       (no valid UDP DNS response received)
+--   bit 1 (2):  !txid_ok       (response transaction ID mismatch)
+--   bit 2 (4):  !is_response   (QR bit not set)
+--   bit 3 (8):  !rcode_ok      (RCODE != NOERROR)
+--   bit 4 (16): !has_answer    (ANCOUNT == 0)
+--   bit 5 (32): !latency_ok    (elapsed_ms > max_ms)
+-- Returns 0 if and only if all 6 invariants hold.
+abbrev pub probe_verdict : Bool → Bool → Bool → Bool → Bool → Bool → ℕ
+probe_verdict replied txid_ok is_response rcode_ok has_answer latency_ok =
+    (cond replied 0 1)
+    + (cond txid_ok 0 2)
+    + (cond is_response 0 4)
+    + (cond rcode_ok 0 8)
+    + (cond has_answer 0 16)
+    + (cond latency_ok 0 32)
+
+-- Boolean healthy verdict: true iff all 6 probe invariants hold.
+abbrev pub is_healthy : Bool → Bool → Bool → Bool → Bool → Bool → Bool
+is_healthy replied txid_ok is_response rcode_ok has_answer latency_ok =
+    replied && txid_ok && is_response && rcode_ok && has_answer && latency_ok

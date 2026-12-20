@@ -1,0 +1,107 @@
+//! Formally verified core logic for dns-probe.
+//!
+//! Written in plain Rattle with #![total] (guaranteed never to panic and always
+//! terminate) and AnTT requires/ensures contracts checked at compile time.
+
+#![total]
+
+pub const DNS_HEADER_LEN: usize = 12;
+pub const RCODE_NOERROR: u8 = 0;
+
+pub const ERR_NO_REPLY: u8 = 1;
+pub const ERR_TXID_MISMATCH: u8 = 2;
+pub const ERR_NOT_RESPONSE: u8 = 4;
+pub const ERR_BAD_RCODE: u8 = 8;
+pub const ERR_NO_ANSWER: u8 = 16;
+pub const ERR_HIGH_LATENCY: u8 = 32;
+
+/// Returns true iff len is at least the 12-byte RFC 1035 DNS header size.
+pub fn is_valid_header_len(len: usize) -> bool
+    ensures { (result ≡ true) ↔ (12 ≤ len) }
+{
+    len >= DNS_HEADER_LEN
+}
+
+/// Extracts the 16-bit big-endian DNS transaction ID from bytes [0..2].
+pub fn extract_txid(buf: &[u8]) -> u16
+    requires { 12 ≤ length buf.now }
+{
+    (buf[0] as u16) * 256 + (buf[1] as u16)
+}
+
+/// Extracts the RFC 1035 QR (query/response) flag from bit 7 of byte 2.
+/// True iff the packet is a DNS response ((buf[2] & 0x80) != 0).
+pub fn extract_is_response(buf: &[u8]) -> bool
+    requires { 12 ≤ length buf.now }
+{
+    buf[2] >= 128
+}
+
+/// Extracts the 4-bit RFC 1035 RCODE from the low nibble of byte 3 (buf[3] & 0x0f).
+/// Formally proves result <= 15.
+pub fn extract_rcode(buf: &[u8]) -> u8
+    requires { 12 ≤ length buf.now }
+    ensures { result ≤ 15 }
+{
+    buf[3] % 16
+}
+
+/// Extracts the 16-bit big-endian ANCOUNT (answer record count) from bytes [6..8].
+pub fn extract_ancount(buf: &[u8]) -> u16
+    requires { 12 ≤ length buf.now }
+{
+    (buf[6] as u16) * 256 + (buf[7] as u16)
+}
+
+/// Returns true iff elapsed_ms <= max_ms.
+pub fn latency_within(elapsed_ms: u64, max_ms: u64) -> bool
+    ensures { (result ≡ true) ↔ (elapsed_ms ≤ max_ms) }
+{
+    elapsed_ms <= max_ms
+}
+
+/// Evaluates all six DNS probe invariants into an exact 6-bit bitmask:
+/// - bit 0 (1):  !replied
+/// - bit 1 (2):  !txid_ok
+/// - bit 2 (4):  !is_response
+/// - bit 3 (8):  !rcode_ok
+/// - bit 4 (16): !has_answer
+/// - bit 5 (32): !latency_ok
+///
+/// Formally proves result <= 63 and result == 0 iff all 6 flags are true.
+pub fn evaluate_probe(
+    replied: bool,
+    txid_ok: bool,
+    is_response: bool,
+    rcode_ok: bool,
+    has_answer: bool,
+    latency_ok: bool,
+) -> u8
+    ensures { result ≡ specs.probe_verdict replied txid_ok is_response rcode_ok has_answer latency_ok }
+    ensures { result ≤ 63 }
+    ensures { (result ≡ 0) ↔ (replied ≡ true × txid_ok ≡ true × is_response ≡ true × rcode_ok ≡ true × has_answer ≡ true × latency_ok ≡ true) }
+{
+    let b0: u8 = if replied { 0 } else { ERR_NO_REPLY };
+    let b1: u8 = if txid_ok { 0 } else { ERR_TXID_MISMATCH };
+    let b2: u8 = if is_response { 0 } else { ERR_NOT_RESPONSE };
+    let b3: u8 = if rcode_ok { 0 } else { ERR_BAD_RCODE };
+    let b4: u8 = if has_answer { 0 } else { ERR_NO_ANSWER };
+    let b5: u8 = if latency_ok { 0 } else { ERR_HIGH_LATENCY };
+    b0 + b1 + b2 + b3 + b4 + b5
+}
+
+/// Returns true iff all six DNS probe invariants hold.
+/// Formally proved equivalent to evaluate_probe(...) == 0.
+pub fn is_healthy(
+    replied: bool,
+    txid_ok: bool,
+    is_response: bool,
+    rcode_ok: bool,
+    has_answer: bool,
+    latency_ok: bool,
+) -> bool
+    ensures { result ≡ specs.is_healthy replied txid_ok is_response rcode_ok has_answer latency_ok }
+    ensures { (result ≡ true) ↔ (specs.probe_verdict replied txid_ok is_response rcode_ok has_answer latency_ok ≡ 0) }
+{
+    replied && txid_ok && is_response && rcode_ok && has_answer && latency_ok
+}

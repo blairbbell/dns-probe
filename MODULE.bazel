@@ -1,0 +1,7 @@
+"""dns-probe: formally verified RFC 1035 UDP DNS latency & response validator in Rattle."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",
+)

@@ -1,0 +1,425 @@
+#![dialect(Rust)]
+
+//! dns-probe: strictly read-only RFC 1035 UDP DNS latency & response validator.
+//!
+//! Calls formally verified core functions from dns_probe_core (plain Rattle + AnTT):
+//!   - dns_probe_core::is_valid_header_len
+//!   - dns_probe_core::extract_txid
+//!   - dns_probe_core::extract_is_response
+//!   - dns_probe_core::extract_rcode
+//!   - dns_probe_core::extract_ancount
+//!   - dns_probe_core::latency_within
+//!   - dns_probe_core::evaluate_probe
+//!   - dns_probe_core::is_healthy
+
+use std::env;
+use std::net::UdpSocket;
+use std::process;
+use std::time::{Duration, Instant};
+
+const DEFAULT_SERVERS: [&str; 1] = ["127.0.0.1:53"];
+const DEFAULT_DOMAIN: &str = "cloudflare.com";
+const DEFAULT_TIMEOUT_MS: u64 = 2000;
+const DEFAULT_MAX_LATENCY_MS: u64 = 250;
+const DEFAULT_COUNT: u32 = 1;
+
+struct CliConfig {
+    servers: Vec<String>,
+    domain: String,
+    timeout_ms: u64,
+    max_latency_ms: u64,
+    count: u32,
+}
+
+fn print_usage() {
+    println!("dns-probe - formally verified RFC 1035 UDP DNS latency & response validator");
+    println!();
+    println!("Usage: dns-probe [OPTIONS]");
+    println!();
+    println!("Options:");
+    println!("  --server IP:PORT       Target DNS server (repeatable; default: 127.0.0.1:53)");
+    println!("  --domain NAME          Domain name to query for A record (default: cloudflare.com)");
+    println!("  --timeout-ms N         UDP read/write timeout in ms (default: 2000)");
+    println!("  --max-latency-ms N     Maximum healthy latency in ms (default: 250)");
+    println!("  --count N              Number of probes per server (default: 1)");
+    println!("  -h, --help             Show this help");
+    println!();
+    println!("Exit codes:");
+    println!("  0  HEALTHY   (all probes passed all 6 verified invariants)");
+    println!("  1  UNHEALTHY (one or more probes failed)");
+    println!("  2  CLI or configuration error");
+}
+
+fn parse_u64_arg(flag: &str, val: &str) -> Result<u64, String> {
+    val.parse::<u64>()
+        .map_err(|_| format!("invalid integer for {}: '{}'", flag, val))
+}
+
+fn parse_u32_arg(flag: &str, val: &str) -> Result<u32, String> {
+    val.parse::<u32>()
+        .map_err(|_| format!("invalid integer for {}: '{}'", flag, val))
+}
+
+fn parse_args() -> Result<Option<CliConfig>, String> {
+    let args: Vec<String> = env::args().collect();
+    let mut servers: Vec<String> = Vec::new();
+    let mut domain = String::from(DEFAULT_DOMAIN);
+    let mut timeout_ms = DEFAULT_TIMEOUT_MS;
+    let mut max_latency_ms = DEFAULT_MAX_LATENCY_MS;
+    let mut count = DEFAULT_COUNT;
+
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-h" || arg == "--help" {
+            print_usage();
+            return Ok(None);
+        } else if arg == "--server" {
+            i += 1;
+            if i >= args.len() {
+                return Err(String::from("--server requires an IP:PORT argument"));
+            }
+            servers.push(args[i].clone());
+        } else if arg == "--domain" {
+            i += 1;
+            if i >= args.len() {
+                return Err(String::from("--domain requires a domain name"));
+            }
+            domain = args[i].clone();
+        } else if arg == "--timeout-ms" {
+            i += 1;
+            if i >= args.len() {
+                return Err(String::from("--timeout-ms requires a millisecond value"));
+            }
+            timeout_ms = parse_u64_arg("--timeout-ms", &args[i])?;
+            if timeout_ms == 0 {
+                return Err(String::from("--timeout-ms must be >= 1"));
+            }
+        } else if arg == "--max-latency-ms" {
+            i += 1;
+            if i >= args.len() {
+                return Err(String::from("--max-latency-ms requires a millisecond value"));
+            }
+            max_latency_ms = parse_u64_arg("--max-latency-ms", &args[i])?;
+        } else if arg == "--count" {
+            i += 1;
+            if i >= args.len() {
+                return Err(String::from("--count requires a positive integer"));
+            }
+            count = parse_u32_arg("--count", &args[i])?;
+            if count == 0 {
+                return Err(String::from("--count must be >= 1"));
+            }
+        } else {
+            return Err(format!("unknown argument: {}", arg));
+        }
+        i += 1;
+    }
+
+    if servers.is_empty() {
+        for s in DEFAULT_SERVERS.iter() {
+            servers.push(String::from(*s));
+        }
+    }
+
+    Ok(Some(CliConfig {
+        servers,
+        domain,
+        timeout_ms,
+        max_latency_ms,
+        count,
+    }))
+}
+
+fn rcode_name(rcode: u8) -> &'static str {
+    match rcode {
+        0 => "NOERROR",
+        1 => "FORMERR",
+        2 => "SERVFAIL",
+        3 => "NXDOMAIN",
+        4 => "NOTIMP",
+        5 => "REFUSED",
+        6 => "YXDOMAIN",
+        7 => "YXRRSET",
+        8 => "NXRRSET",
+        9 => "NOTAUTH",
+        10 => "NOTZONE",
+        _ => "UNKNOWN",
+    }
+}
+
+fn build_a_query(txid: u16, domain: &str) -> Result<Vec<u8>, String> {
+    let trimmed = domain.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(format!("invalid domain name: '{}'", domain));
+    }
+
+    let mut pkt: Vec<u8> = Vec::with_capacity(64);
+    // 12-byte RFC 1035 header
+    pkt.push((txid >> 8) as u8);
+    pkt.push((txid & 0xff) as u8);
+    pkt.push(0x01); // RD = 1, standard query
+    pkt.push(0x00);
+    pkt.push(0x00);
+    pkt.push(0x01); // QDCOUNT = 1
+    pkt.push(0x00);
+    pkt.push(0x00); // ANCOUNT = 0
+    pkt.push(0x00);
+    pkt.push(0x00); // NSCOUNT = 0
+    pkt.push(0x00);
+    pkt.push(0x00); // ARCOUNT = 0
+
+    for label in trimmed.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return Err(format!("invalid DNS label '{}' in domain '{}'", label, domain));
+        }
+        pkt.push(bytes.len() as u8);
+        for b in bytes {
+            pkt.push(*b);
+        }
+    }
+    pkt.push(0x00); // root label
+    pkt.push(0x00);
+    pkt.push(0x01); // QTYPE = A
+    pkt.push(0x00);
+    pkt.push(0x01); // QCLASS = IN
+
+    Ok(pkt)
+}
+
+fn format_failure_reasons(code: u8) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if (code & dns_probe_core::ERR_NO_REPLY) != 0 {
+        parts.push("no-reply");
+    }
+    if (code & dns_probe_core::ERR_TXID_MISMATCH) != 0 {
+        parts.push("txid-mismatch");
+    }
+    if (code & dns_probe_core::ERR_NOT_RESPONSE) != 0 {
+        parts.push("not-response");
+    }
+    if (code & dns_probe_core::ERR_BAD_RCODE) != 0 {
+        parts.push("bad-rcode");
+    }
+    if (code & dns_probe_core::ERR_NO_ANSWER) != 0 {
+        parts.push("no-answer");
+    }
+    if (code & dns_probe_core::ERR_HIGH_LATENCY) != 0 {
+        parts.push("high-latency");
+    }
+    parts.join(",")
+}
+
+fn probe_once(
+    server: &str,
+    domain: &str,
+    txid: u16,
+    timeout_ms: u64,
+    max_latency_ms: u64,
+    probe_idx: u32,
+    total_count: u32,
+) -> Result<u8, String> {
+    let query = build_a_query(txid, domain)?;
+
+    let sock = UdpSocket::bind("0.0.0.0:0")
+        .map_err(|e| format!("failed to bind UDP socket: {}", e))?;
+    let timeout = Duration::from_millis(timeout_ms);
+    sock.set_read_timeout(Some(timeout))
+        .map_err(|e| format!("failed to set read timeout: {}", e))?;
+    sock.set_write_timeout(Some(timeout))
+        .map_err(|e| format!("failed to set write timeout: {}", e))?;
+
+    let start = Instant::now();
+    if let Err(e) = sock.send_to(&query, server) {
+        let code = dns_probe_core::evaluate_probe(false, false, false, false, false, false);
+        println!(
+            "[{}/{}] {} q={} txid=0x{:04x} status=FAIL(code={} [{}]) err=send: {}",
+            probe_idx,
+            total_count,
+            server,
+            domain,
+            txid,
+            code,
+            format_failure_reasons(code),
+            e
+        );
+        return Ok(code);
+    }
+
+    let mut buf = [0u8; 512];
+    match sock.recv_from(&mut buf) {
+        Ok((n, _src)) => {
+            let elapsed = start.elapsed();
+            let elapsed_us: u64 = elapsed.as_secs() * 1_000_000 + (elapsed.subsec_nanos() as u64) / 1_000;
+            let elapsed_ms: u64 = elapsed_us / 1_000;
+
+            if !dns_probe_core::is_valid_header_len(n) {
+                let code = dns_probe_core::evaluate_probe(false, false, false, false, false, false);
+                println!(
+                    "[{}/{}] {} q={} txid=0x{:04x} bytes={} latency={}.{:03}ms status=FAIL(code={} [{}]) err=short-header",
+                    probe_idx,
+                    total_count,
+                    server,
+                    domain,
+                    txid,
+                    n,
+                    elapsed_ms,
+                    elapsed_us % 1000,
+                    code,
+                    format_failure_reasons(code)
+                );
+                return Ok(code);
+            }
+
+            let resp = &buf[..n];
+            let resp_txid = dns_probe_core::extract_txid(resp);
+            let is_resp = dns_probe_core::extract_is_response(resp);
+            let rcode = dns_probe_core::extract_rcode(resp);
+            let ancount = dns_probe_core::extract_ancount(resp);
+
+            let txid_ok = resp_txid == txid;
+            let rcode_ok = rcode == dns_probe_core::RCODE_NOERROR;
+            let has_answer = ancount > 0;
+            let latency_ok = dns_probe_core::latency_within(elapsed_ms, max_latency_ms);
+
+            let code = dns_probe_core::evaluate_probe(
+                true,
+                txid_ok,
+                is_resp,
+                rcode_ok,
+                has_answer,
+                latency_ok,
+            );
+            let healthy = dns_probe_core::is_healthy(
+                true,
+                txid_ok,
+                is_resp,
+                rcode_ok,
+                has_answer,
+                latency_ok,
+            );
+
+            if healthy {
+                println!(
+                    "[{}/{}] {} q={} txid=0x{:04x} rcode={}({}) ancount={} latency={}.{:03}ms status=OK",
+                    probe_idx,
+                    total_count,
+                    server,
+                    domain,
+                    resp_txid,
+                    rcode_name(rcode),
+                    rcode,
+                    ancount,
+                    elapsed_ms,
+                    elapsed_us % 1000
+                );
+            } else {
+                println!(
+                    "[{}/{}] {} q={} txid=0x{:04x} (want 0x{:04x}) qr={} rcode={}({}) ancount={} latency={}.{:03}ms status=FAIL(code={} [{}])",
+                    probe_idx,
+                    total_count,
+                    server,
+                    domain,
+                    resp_txid,
+                    txid,
+                    is_resp,
+                    rcode_name(rcode),
+                    rcode,
+                    ancount,
+                    elapsed_ms,
+                    elapsed_us % 1000,
+                    code,
+                    format_failure_reasons(code)
+                );
+            }
+            Ok(code)
+        }
+        Err(e) => {
+            let elapsed = start.elapsed();
+            let elapsed_us: u64 = elapsed.as_secs() * 1_000_000 + (elapsed.subsec_nanos() as u64) / 1_000;
+            let elapsed_ms: u64 = elapsed_us / 1_000;
+            let code = dns_probe_core::evaluate_probe(false, false, false, false, false, false);
+            println!(
+                "[{}/{}] {} q={} txid=0x{:04x} latency={}.{:03}ms status=FAIL(code={} [{}]) err=recv: {}",
+                probe_idx,
+                total_count,
+                server,
+                domain,
+                txid,
+                elapsed_ms,
+                elapsed_us % 1000,
+                code,
+                format_failure_reasons(code),
+                e
+            );
+            Ok(code)
+        }
+    }
+}
+
+fn main() {
+    let cfg = match parse_args() {
+        Ok(Some(c)) => c,
+        Ok(None) => process::exit(0),
+        Err(e) => {
+            eprintln!("error: {}", e);
+            eprintln!("Run with --help for usage.");
+            process::exit(2);
+        }
+    };
+
+    // Validate domain upfront before sending any packets.
+    if let Err(e) = build_a_query(0x4200, &cfg.domain) {
+        eprintln!("error: {}", e);
+        process::exit(2);
+    }
+
+    println!(
+        "dns-probe: domain={} servers={} count={} timeout_ms={} max_latency_ms={}",
+        cfg.domain,
+        cfg.servers.len(),
+        cfg.count,
+        cfg.timeout_ms,
+        cfg.max_latency_ms
+    );
+
+    let mut aggregate_code: u8 = 0;
+    let mut seq: u16 = 0;
+
+    for server in cfg.servers.iter() {
+        for c in 1..=cfg.count {
+            let txid: u16 = 0x4200u16.wrapping_add(seq);
+            seq = seq.wrapping_add(1);
+            match probe_once(
+                server,
+                &cfg.domain,
+                txid,
+                cfg.timeout_ms,
+                cfg.max_latency_ms,
+                c,
+                cfg.count,
+            ) {
+                Ok(code) => {
+                    aggregate_code |= code;
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    process::exit(2);
+                }
+            }
+        }
+    }
+
+    if aggregate_code == 0 {
+        println!("Verdict: HEALTHY (code=0)");
+        process::exit(0);
+    } else {
+        println!(
+            "Verdict: UNHEALTHY (code={} [{}])",
+            aggregate_code,
+            format_failure_reasons(aggregate_code)
+        );
+        process::exit(1);
+    }
+}
